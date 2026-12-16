@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Synapse Security Shield 최소 권한 데스크톱 보안 정책",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

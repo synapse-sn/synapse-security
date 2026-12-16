@@ -2,7 +2,6 @@
 name = "synapse-security"
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/synapse-sn/synapse-security"
 description = "외부 의존성 0개(순수 Rust std) 통합 보안 감사 · PE Authenticode · RFC 8032 Ed25519/HMAC-SHA256 암호화 서명 엔진"
 license = "MIT"
 
@@ -14,11 +13,6 @@ path = "src/lib.rs"
 name = "synapse-security"
 path = "src/main.rs"
 
-# 외부 크레이트 0개 원칙 (100% 순수 Rust std)
+# 외부 크레이트 0개 원칙 (워크스페이스 내부 0-Dep synapse-core만 참조)
 [dependencies]
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-strip = true
+synapse-core = { path = "core" }

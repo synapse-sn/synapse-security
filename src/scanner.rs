@@ -4,7 +4,14 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::config::{DEFAULT_IGNORE_DIRS, MAX_BINARY_HEADER_BYTES, MAX_SOURCE_FILE_BYTES};
+use crate::adaptive::{
+    prioritize_files_by_immune_risk, ImmunePolicy, SecurityTimeSeriesStore,
+};
+use crate::config::{
+    DEFAULT_IGNORE_DIRS, DRIVE_IGNORE_DIRS_LOWER, DRIVE_MAX_FILES_PER_PULSE,
+    MAX_BINARY_HEADER_BYTES, MAX_SOURCE_FILE_BYTES,
+};
+use crate::entropy::is_suspicious_high_entropy;
 use crate::pool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,6 +51,15 @@ pub struct DiscoveredFile {
 
 /// 보안 감사 및 머클 루트 대상 파일 수집
 pub fn discover_files(root: &Path, extra_ignores: &[String]) -> Result<Vec<DiscoveredFile>, String> {
+    discover_files_bounded(root, extra_ignores, DRIVE_MAX_FILES_PER_PULSE)
+}
+
+/// 상한 파일 수 제한을 적용한 보안 감사 대상 파일 수집 (드라이브 전체 스캔 안전장치)
+pub fn discover_files_bounded(
+    root: &Path,
+    extra_ignores: &[String],
+    max_files: usize,
+) -> Result<Vec<DiscoveredFile>, String> {
     if !root.exists() {
         return Err(format!("대상 경로를 찾을 수 없습니다: {}", root.display()));
     }
@@ -54,7 +70,7 @@ pub fn discover_files(root: &Path, extra_ignores: &[String]) -> Result<Vec<Disco
         }
         return Ok(out);
     }
-    walk_recursive(root, root, extra_ignores, &mut out);
+    walk_recursive(root, root, extra_ignores, max_files, &mut out);
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
 }
@@ -63,12 +79,19 @@ fn walk_recursive(
     base: &Path,
     cur: &Path,
     extra_ignores: &[String],
+    max_files: usize,
     out: &mut Vec<DiscoveredFile>,
 ) {
+    if out.len() >= max_files {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= max_files {
+            return;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -77,6 +100,7 @@ fn walk_recursive(
         }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
+        let name_lower = name.to_ascii_lowercase();
         let rel = path
             .strip_prefix(base)
             .unwrap_or(&path)
@@ -85,11 +109,12 @@ fn walk_recursive(
 
         if ft.is_dir() {
             if DEFAULT_IGNORE_DIRS.contains(&name.as_str())
+                || DRIVE_IGNORE_DIRS_LOWER.contains(&name_lower.as_str())
                 || extra_ignores.iter().any(|p| p == &name || p == &rel)
             {
                 continue;
             }
-            walk_recursive(base, &path, extra_ignores, out);
+            walk_recursive(base, &path, extra_ignores, max_files, out);
         } else if ft.is_file() {
             if extra_ignores.iter().any(|p| p == &name || p == &rel) {
                 continue;
@@ -103,6 +128,36 @@ fn walk_recursive(
             }
         }
     }
+}
+
+/// 커널 실시간 감시 이벤트용 초경량 무시 경로 판정 (< 0.01ms, 디스크 I/O 없음)
+/// - 감시 기준 루트(`base`) 기준 상대 경로 컴포넌트만 검사하여, 사용자가 직접 지정한 폴더는 무시하지 않음
+pub fn is_ignored_watch_path(base: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    for comp in rel.components() {
+        let name = comp.as_os_str().to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
+            || DRIVE_IGNORE_DIRS_LOWER.contains(&lower.as_str())
+            || lower == "synapsesecurity"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 단일 파일 경로를 보안 스캔 대상(`DiscoveredFile`)으로 즉시 분류
+pub fn classify_single_path(base: &Path, path: &Path) -> Option<DiscoveredFile> {
+    if is_ignored_watch_path(base, path) {
+        return None;
+    }
+    let df = classify_file(base, path)?;
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if !df.is_binary && size > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    Some(df)
 }
 
 fn classify_file(base: &Path, path: &Path) -> Option<DiscoveredFile> {
@@ -158,20 +213,52 @@ fn classify_file(base: &Path, path: &Path) -> Option<DiscoveredFile> {
     })
 }
 
-/// 멀티스레드 병렬 보안 감사 실행 (시크릿 · 취약점 · 약한 암호화 · PE Authenticode)
+/// 단일 파일 정밀 보안 감사 (증분 0-Read 드라이브 감시 엔진용)
+pub fn scan_single_file(file: &DiscoveredFile, immune_policy: &ImmunePolicy) -> Vec<SecurityFinding> {
+    if immune_policy.trusted_paths.iter().any(|tp| tp == &file.rel_path) {
+        return Vec::new();
+    }
+    let raw_findings = if file.is_binary {
+        scan_binary_authenticode(file)
+    } else {
+        scan_source_security(file)
+    };
+    raw_findings
+        .into_iter()
+        .filter(|finding| {
+            // ERROR는 면역 정책으로도 절대 완화 불가 (치명 규칙 영구 하드락)
+            if finding.severity == Severity::Error {
+                true
+            } else {
+                !immune_policy
+                    .muted_warn_rules
+                    .iter()
+                    .any(|r| r == &finding.rule_id)
+            }
+        })
+        .collect()
+}
+
+/// 멀티스레드 병렬 보안 감사 실행 (시계열 EMA 우선 정렬 + 자기개선 면역 정책 + 고엔트로피 랜섬웨어 탐지)
 pub fn scan_workspace(
     target: &Path,
     extra_ignores: &[String],
     threads: usize,
 ) -> Result<(usize, Vec<SecurityFinding>), String> {
-    let files = discover_files(target, extra_ignores)?;
+    let root = if target.is_file() {
+        target.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+    } else {
+        target.to_path_buf()
+    };
+    let state_root = crate::quarantine::resolve_state_root(&root);
+    let mut files = discover_files(target, extra_ignores)?;
+    let ts_store = SecurityTimeSeriesStore::load(&state_root);
+    prioritize_files_by_immune_risk(&mut files, &ts_store.records);
+    let immune_policy = ImmunePolicy::load(&state_root);
+
     let total = files.len();
     let per_file: Vec<Vec<SecurityFinding>> = pool::parallel_map(&files, threads, |f| {
-        if f.is_binary {
-            scan_binary_authenticode(f)
-        } else {
-            scan_source_security(f)
-        }
+        scan_single_file(f, &immune_policy)
     });
     let mut findings: Vec<SecurityFinding> = per_file.into_iter().flatten().collect();
     findings.sort_by(|a, b| {
@@ -184,7 +271,7 @@ pub fn scan_workspace(
 }
 
 fn scan_source_security(file: &DiscoveredFile) -> Vec<SecurityFinding> {
-    let Ok(content) = fs::read_to_string(&file.path) else {
+    let Ok(raw_bytes) = fs::read(&file.path) else {
         return Vec::new();
     };
     let is_test = file.rel_path.contains("test")
@@ -192,6 +279,30 @@ fn scan_source_security(file: &DiscoveredFile) -> Vec<SecurityFinding> {
         || file.rel_path.contains("fixture");
     let mut out = Vec::new();
 
+    // SEC-ENTROPY-001: 고엔트로피 암호화/난독화 페이로드(랜섬웨어 징후) 탐지
+    if !is_test {
+        let (suspicious, ent_x100) = is_suspicious_high_entropy(&raw_bytes);
+        if suspicious {
+            out.push(SecurityFinding {
+                rule_id: "SEC-ENTROPY-001".to_string(),
+                severity: Severity::Warning,
+                file: file.path.clone(),
+                line: 1,
+                message: format!(
+                    "비정상적 고엔트로피({:.2} bits/byte) 파일이 감지되었습니다 (랜섬웨어 암호화 또는 난독화 페이로드 의심).",
+                    ent_x100 as f64 / 100.0
+                ),
+                hint: Some("파일 무결성 확인 또는 필요 시 격리소(quarantine)로 이동하세요.".to_string()),
+            });
+        }
+    }
+
+    let Ok(content) = String::from_utf8(raw_bytes) else {
+        return out;
+    };
+
+    let is_self_rule_file = file.rel_path.ends_with("scanner.rs")
+        || file.rel_path.ends_with("security_rule.rs");
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
@@ -202,7 +313,7 @@ fn scan_source_security(file: &DiscoveredFile) -> Vec<SecurityFinding> {
         {
             continue;
         }
-        if is_test || trimmed.contains(".contains(") {
+        if is_test || (is_self_rule_file && trimmed.contains(".contains(")) {
             continue;
         }
 

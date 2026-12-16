@@ -1,9 +1,16 @@
 //! Synapse Security CLI (`synapse-security.exe`)
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
+use crate::adaptive::{
+    analyze_security_trend, calibrate_immune_policy, compute_security_hotspots,
+    SecurityTimeSeriesStore,
+};
 use crate::config::{
     ED25519_KEY_FILE_NAME, ED25519_PUB_FILE_NAME, ENV_HMAC_SECRET, ENV_SIGN_KEY, STATE_DIR_NAME,
 };
@@ -12,19 +19,24 @@ use crate::crypto::{
     sign_workspace_ed25519, sign_workspace_hmac, verify_workspace_attestation, zeroize_bytes,
     SecurityAttestation,
 };
+use crate::quarantine::{list_quarantined, quarantine_file, restore_quarantined};
+use crate::watch::run_watch_pulse;
 use crate::SecurityEngine;
 
 const HELP_TEXT: &str = "\
-Synapse Security v0.1.0 (외부 의존성 0개 · 순수 Rust 통합 보안 감사 & Ed25519/HMAC 암호화 서명 엔진)
+Synapse Security Shield v0.2.0 (외부 의존성 0개 · 시계열 이상탐지 · 자기개선 면역 · Ed25519 서명 보안 프로그램)
 
 사용법:
-  synapse-security scan [경로] [--strict] [-j]         시크릿·SQLi·취약암호화·PE Authenticode 보안 감사
+  synapse-security scan [경로] [--strict] [-j]         시크릿·SQLi·약한암호화·고엔트로피·PE Authenticode 감사
+  synapse-security watch [경로] [--interval <초>] [--once]
+                                                       실시간 보안 감시 (시계열 기록 · 랜섬웨어 이상탐지 · 면역 태세 자동 조정)
+  synapse-security trend [경로]                        시계열 보안 추세 & Z-Score 이상 급증 분석
+  synapse-security hotspots [경로]                     시계열 EMA 기반 보안 위험 핫스팟 TOP-10
+  synapse-security immune [경로] [--apply]             자기 개선 면역 정책 분석 및 안전 WARN 보정 적용
+  synapse-security quarantine <add|list|restore> ...   위협 파일 XOR 무력화 안전 격리 및 무결성 복구
   synapse-security keygen [--out <디렉토리>]            Ed25519 서명 키쌍 생성 (ed25519.key / .pub)
   synapse-security sign [경로] [--key <파일> | --hmac-secret <키>] [--out <파일>] [--allow-errors]
-                                                       보안 감사 + 머클 루트 기반 암호화 증명서 서명 발급
-                                                       (환경변수 SYNAPSE_SIGN_KEY / SYNAPSE_HMAC_SECRET 자동 지원)
   synapse-security verify [경로] --pub <파일> [--attestation <파일>]
-                                                       서명 진위 + 워크스페이스 위변조 검증 (--pub 핀닝 강제)
   synapse-security -v | -h                             버전 / 도움말";
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -38,6 +50,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     match args[0].as_str() {
         "scan" => cmd_scan(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
+        "trend" => cmd_trend(&args[1..]),
+        "hotspots" => cmd_hotspots(&args[1..]),
+        "immune" => cmd_immune(&args[1..]),
+        "quarantine" => cmd_quarantine(&args[1..]),
         "keygen" => cmd_keygen(&args[1..]),
         "sign" => cmd_sign(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -374,6 +391,174 @@ fn cmd_verify(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("[검증 차단] {e}");
+            2
+        }
+    }
+}
+
+fn cmd_watch(args: &[String]) -> i32 {
+    let mut target = PathBuf::from(".");
+    let mut interval_override: Option<u64> = None;
+    let mut once = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--interval" | "-i" if i + 1 < args.len() => {
+                interval_override = args[i + 1].parse::<u64>().ok();
+                i += 1;
+            }
+            "--once" => once = true,
+            other if !other.starts_with('-') => target = PathBuf::from(other),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let engine = SecurityEngine::default();
+    let mut prev_hashes: HashMap<String, String> = HashMap::new();
+    println!("=== Synapse Security Shield 실시간 감시 시작: {} ===", target.display());
+    loop {
+        match run_watch_pulse(&target, &engine, &mut prev_hashes) {
+            Ok(pulse) => {
+                let next_sec = interval_override.unwrap_or_else(|| pulse.posture.recommended_watch_interval_sec());
+                println!(
+                    "[PULSE][{}] 파일={} | 변경={} | 고엔트로피={} | 오류={} 경고={} | {}ms | 다음={}s | {}",
+                    pulse.posture.as_str(),
+                    pulse.total_files,
+                    pulse.changed_files,
+                    pulse.high_entropy_files,
+                    pulse.error_count,
+                    pulse.warning_count,
+                    pulse.duration_ms,
+                    next_sec,
+                    pulse.trend.summary_note
+                );
+                if once {
+                    return if pulse.error_count > 0 || pulse.trend.ransomware_spike_detected { 1 } else { 0 };
+                }
+                thread::sleep(Duration::from_secs(next_sec.max(1)));
+            }
+            Err(e) => {
+                eprintln!("[실시간 감시 오류] {e}");
+                return 2;
+            }
+        }
+    }
+}
+
+fn cmd_trend(args: &[String]) -> i32 {
+    let root = args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let store = SecurityTimeSeriesStore::load(&root);
+    let t = analyze_security_trend(&store.records);
+    println!("=== Synapse Security 시계열 보안 추세 리포트 ===");
+    println!("누적 감시 횟수   : {}회", t.total_runs);
+    println!("최근 진단        : 오류 {}건 | 경고 {}건 | 변경 {}건 | 고엔트로피 {}건", t.latest_errors, t.latest_warnings, t.latest_changed_files, t.latest_high_entropy_files);
+    println!("Z-Score          : 위협 {:.2}σ | 파일변경/엔트로피 {:.2}σ", t.threat_zscore_x100 as f64 / 100.0, t.change_zscore_x100 as f64 / 100.0);
+    println!("상태 진단        : {}", t.summary_note);
+    0
+}
+
+fn cmd_hotspots(args: &[String]) -> i32 {
+    let root = args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let store = SecurityTimeSeriesStore::load(&root);
+    let list = compute_security_hotspots(&store.records, 10);
+    println!("=== 시계열 EMA 보안 위험 핫스팟 TOP-10 ===");
+    if list.is_empty() {
+        println!("누적된 보안 위험 핫스팟이 없습니다.");
+        return 0;
+    }
+    for (idx, h) in list.iter().enumerate() {
+        println!("{:>2}. {} (EMA 위험도 {:.3} | 누적 {}회)", idx + 1, h.rel_path, h.ema_risk_x1000 as f64 / 1000.0, h.hit_runs);
+    }
+    0
+}
+
+fn cmd_immune(args: &[String]) -> i32 {
+    let apply = args.iter().any(|a| a == "--apply");
+    let root = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let store = SecurityTimeSeriesStore::load(&root);
+    match calibrate_immune_policy(&root, &store.records, apply) {
+        Ok(rep) => {
+            println!("=== Synapse Security 자기 개선 면역 엔진 ===");
+            println!("현재 면역 태세   : {} (권장 감시 주기 {}초)", rep.posture.as_str(), rep.recommended_interval_sec);
+            if rep.suggested_mute_rules.is_empty() {
+                println!("자동 완화 대상 WARN 규칙 없음 (치명 규칙은 영구 하드락 보호)");
+            } else {
+                for (r, c) in &rep.suggested_mute_rules {
+                    println!("  - 완화 제안: {r} (반복 승인 {c}회)");
+                }
+            }
+            if !rep.blocked_critical_rules.is_empty() {
+                println!("영구 하드락 보호됨: {}", rep.blocked_critical_rules.join(", "));
+            }
+            if let Some(p) = rep.saved_path {
+                println!("면역 정책 저장 완료: {p}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("[면역 보정 오류] {e}");
+            1
+        }
+    }
+}
+
+fn cmd_quarantine(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
+        eprintln!("사용법: synapse-security quarantine <add <파일> [사유] | list [루트] | restore <ID> [루트]>");
+        return 2;
+    };
+    match sub {
+        "list" => {
+            let root = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            let list = list_quarantined(&root);
+            println!("=== 안전 격리소 목록 ({}건) ===", list.len());
+            for e in list {
+                println!("  {} | {} ({} bytes) | 사유: {}", e.id, e.original_path, e.size_bytes, e.reason);
+            }
+            0
+        }
+        "add" => {
+            let Some(file) = args.get(1) else {
+                eprintln!("격리할 파일 경로를 지정하세요.");
+                return 2;
+            };
+            let reason = args.get(2).map(|s| s.as_str()).unwrap_or("수동 보안 격리");
+            let root = PathBuf::from(".");
+            match quarantine_file(&root, Path::new(file), reason) {
+                Ok(e) => {
+                    println!("격리 완료: {} -> ID {}", e.original_path, e.id);
+                    0
+                }
+                Err(err) => {
+                    eprintln!("[격리 실패] {err}");
+                    1
+                }
+            }
+        }
+        "restore" => {
+            let Some(id) = args.get(1) else {
+                eprintln!("복구할 격리 ID를 지정하세요.");
+                return 2;
+            };
+            let root = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            match restore_quarantined(&root, id) {
+                Ok(e) => {
+                    println!("무결성 검증 후 복구 완료: {} -> {}", e.id, e.original_path);
+                    0
+                }
+                Err(err) => {
+                    eprintln!("[복구 실패] {err}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("알 수 없는 quarantine 하위 명령: {sub}");
             2
         }
     }

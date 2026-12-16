@@ -1,0 +1,14 @@
+[package]
+name = "synapse-security-shield"
+version = "0.2.0"
+description = "Synapse Security Shield — 시계열 이상탐지 · 자기개선 면역 · Ed25519 무결성 데스크톱 보안 프로그램"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.0.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.0.0", features = [] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+synapse-security = { path = "../.." }
