@@ -105,7 +105,7 @@ fn quarantine_dir(root: &Path) -> PathBuf {
     root.join(STATE_DIR_NAME).join(QUARANTINE_DIR_NAME)
 }
 
-/// 지정 파일을 256-bit 랜덤 키 SHA-256 CTR 스트리밍 암호화로 `.synapse-security/quarantine/<id>.sqrn`에 봉인하고 원본 제거
+/// 지정 파일을 원자적 선이동(TOCTOU 제거) 후 256-bit 랜덤 키 64KB 완전 스트리밍 CTR 암호화로 봉인
 pub fn quarantine_file(
     root: &Path,
     target_file: &Path,
@@ -124,44 +124,81 @@ pub fn quarantine_file(
         ));
     }
 
-    let raw = fs::read(target_file).map_err(|e| format!("격리 파일 읽기 실패: {e}"))?;
-    let sha = sha256_hex(&raw);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let id = format!("q_{}_{}", ts, &sha[..12]);
-
     let qdir = quarantine_dir(root);
     fs::create_dir_all(&qdir).map_err(|e| format!("격리소 디렉토리 생성 실패: {e}"))?;
 
-    // 파일별 256-bit OS CSPRNG 키 생성 + 64KB 청크 CTR 스트리밍 봉인 (임시 파일 -> 원자적 rename)
+    // 1) TOCTOU 원천 차단: 원본 파일을 격리 스테이징으로 원자적 선이동 (교차 드라이브 시 copy+remove 폴백)
+    let pid = std::process::id();
+    let staging_path = qdir.join(format!("staging_{ts}_{pid}.raw"));
+    let moved_atomically = fs::rename(target_file, &staging_path).is_ok();
+    if !moved_atomically {
+        fs::copy(target_file, &staging_path).map_err(|e| format!("격리 스테이징 복사 실패: {e}"))?;
+    }
+
+    // 2) 파일별 256-bit OS CSPRNG 키 생성 + 64KB 청크 완전 스트리밍(입력+해시+암호화 동시 처리, OOM 0%)
     let key = generate_ed25519_keypair()
         .map(|kp| kp.seed)
-        .unwrap_or_else(|_| sha256_raw(format!("FALLBACK:{ts}:{sha}").as_bytes()));
+        .unwrap_or_else(|_| sha256_raw(format!("FALLBACK:{ts}:{pid}").as_bytes()));
 
-    let tmp_path = qdir.join(format!("{id}.sqrn.tmp"));
-    let sealed_path = qdir.join(format!("{id}.sqrn"));
-    {
-        let out_f = File::create(&tmp_path).map_err(|e| format!("격리 임시 파일 생성 실패: {e}"))?;
+    let tmp_sealed = qdir.join(format!("sealing_{ts}_{pid}.sqrn.tmp"));
+    let stream_res = (|| -> Result<(String, usize), String> {
+        let in_f = File::open(&staging_path).map_err(|e| format!("격리 스테이징 열기 실패: {e}"))?;
+        let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, in_f);
+        let out_f = File::create(&tmp_sealed).map_err(|e| format!("격리 임시 파일 생성 실패: {e}"))?;
         let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, out_f);
+
         writer
             .write_all(SQRN_V2_MAGIC)
             .and_then(|_| writer.write_all(&key))
             .map_err(|e| format!("격리 헤더 쓰기 실패: {e}"))?;
 
+        let mut hasher = synapse_core::Sha256Hasher::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         let mut offset = 0u64;
-        for chunk in raw.chunks(STREAM_CHUNK_BYTES) {
-            let mut buf = chunk.to_vec();
-            xor_stream_chunk(&mut buf, &key, offset);
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("격리 스트리밍 읽기 실패: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            xor_stream_chunk(&mut buf[..n], &key, offset);
             writer
-                .write_all(&buf)
+                .write_all(&buf[..n])
                 .map_err(|e| format!("격리 스트리밍 봉인 실패: {e}"))?;
-            offset += chunk.len() as u64;
+            offset += n as u64;
         }
         writer.flush().map_err(|e| format!("격리 파일 플러시 실패: {e}"))?;
+        Ok((hasher.finalize_hex(), offset as usize))
+    })();
+
+    let (sha, size_bytes) = match stream_res {
+        Ok(ok) => ok,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_sealed);
+            if moved_atomically {
+                let _ = fs::rename(&staging_path, target_file);
+            } else {
+                let _ = fs::remove_file(&staging_path);
+            }
+            return Err(e);
+        }
+    };
+
+    let id = format!("q_{}_{}", ts, &sha[..12]);
+    let sealed_path = qdir.join(format!("{id}.sqrn"));
+    if let Err(e) = fs::rename(&tmp_sealed, &sealed_path) {
+        let _ = fs::remove_file(&tmp_sealed);
+        if moved_atomically {
+            let _ = fs::rename(&staging_path, target_file);
+        } else {
+            let _ = fs::remove_file(&staging_path);
+        }
+        return Err(format!("격리 파일 원자적 확정 실패: {e}"));
     }
-    fs::rename(&tmp_path, &sealed_path).map_err(|e| format!("격리 파일 원자적 확정 실패: {e}"))?;
 
     let entry = QuarantinedEntry {
         id: id.clone(),
@@ -169,15 +206,26 @@ pub fn quarantine_file(
         sha256: sha,
         reason: reason.replace('\t', " ").replace('\n', " "),
         timestamp_sec: ts,
-        size_bytes: raw.len(),
+        size_bytes,
     };
 
     let mut entries = list_quarantined(root);
     entries.push(entry.clone());
-    save_index(root, &entries)?;
+    if let Err(e) = save_index(root, &entries) {
+        let _ = fs::remove_file(&sealed_path);
+        if moved_atomically {
+            let _ = fs::rename(&staging_path, target_file);
+        } else {
+            let _ = fs::remove_file(&staging_path);
+        }
+        return Err(e);
+    }
 
-    // 원본 제거 (봉인 및 원자적 인덱스 저장 성공 후에만 수행)
-    fs::remove_file(target_file).map_err(|e| format!("격리 후 원본 파일 제거 실패: {e}"))?;
+    // 봉인 및 원자적 인덱스 확정 후 스테이징(및 교차 드라이브 원본) 안전 삭제
+    let _ = fs::remove_file(&staging_path);
+    if !moved_atomically {
+        fs::remove_file(target_file).map_err(|e| format!("격리 후 원본 파일 제거 실패: {e}"))?;
+    }
     Ok(entry)
 }
 

@@ -1,6 +1,5 @@
 //! 보안 시계열(Time-Series) 텔레메트리 저장소 · Z-Score 이상 탐지 · EMA 위험 핫스팟
 
-use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -245,34 +244,26 @@ pub fn analyze_security_trend(records: &[SecurityTelemetryRecord]) -> SecurityTr
     }
 }
 
-/// EMA(지수이동평균) 기반 반복 보안 위협 파일 핫스팟 TOP-K 산출
+/// EMA(지수이동평균) 기반 반복 보안 위협 파일 핫스팟 TOP-K 산출 (`synapse-core` 공통 커널 위임)
 pub fn compute_security_hotspots(
     records: &[SecurityTelemetryRecord],
     top_k: usize,
 ) -> Vec<SecurityHotspot> {
-    let mut ema: HashMap<String, u64> = HashMap::new();
-    let mut hits: HashMap<String, usize> = HashMap::new();
+    let risk_map = synapse_core::compute_ema_risk_map(
+        records
+            .iter()
+            .map(|r| r.threat_files.iter().map(|s| s.as_str())),
+        EMA_ALPHA_NUM,
+        EMA_ALPHA_DEN,
+    );
 
-    for rec in records {
-        // 기존 항목 감쇠 (1 - alpha)
-        for val in ema.values_mut() {
-            *val = (*val * (EMA_ALPHA_DEN - EMA_ALPHA_NUM)) / EMA_ALPHA_DEN;
-        }
-        // 이번 실행에서 위협이 탐지된 파일에 alpha * 1000 가중치 반영
-        for f in &rec.threat_files {
-            let entry = ema.entry(f.clone()).or_insert(0);
-            *entry += (EMA_ALPHA_NUM * 1000) / EMA_ALPHA_DEN;
-            *hits.entry(f.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let mut list: Vec<SecurityHotspot> = ema
+    let mut list: Vec<SecurityHotspot> = risk_map
         .into_iter()
-        .filter(|(_, risk)| *risk > 0)
-        .map(|(rel_path, ema_risk_x1000)| SecurityHotspot {
-            hit_runs: hits.get(&rel_path).copied().unwrap_or(0),
+        .filter(|(_, (risk, _))| *risk > 0)
+        .map(|(rel_path, (ema_risk_x1000, hit_runs))| SecurityHotspot {
             rel_path,
             ema_risk_x1000,
+            hit_runs,
         })
         .collect();
     list.sort_by(|a, b| {
@@ -286,20 +277,5 @@ pub fn compute_security_hotspots(
 }
 
 fn compute_mean_and_zscore(series: &[f64], latest: f64) -> (f64, f64) {
-    if series.is_empty() {
-        return (0.0, 0.0);
-    }
-    let n = series.len() as f64;
-    let mean = series.iter().sum::<f64>() / n;
-    let var = series.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-    let std = var.sqrt();
-    if std < 1e-6 {
-        if latest > mean + 0.5 {
-            (mean, 3.0)
-        } else {
-            (mean, 0.0)
-        }
-    } else {
-        (mean, (latest - mean) / std)
-    }
+    synapse_core::compute_mean_and_zscore(series, latest)
 }
